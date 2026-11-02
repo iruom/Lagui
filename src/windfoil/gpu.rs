@@ -40,6 +40,7 @@ pub struct Pipeline {
     text: Arc<OnceLock<Pipeline>>,
     affine_variant: Arc<OnceLock<Pipeline>>,
     affine_layout: Option<wgpu::BindGroupLayout>,
+    projective_variant: Arc<OnceLock<Pipeline>>,
 }
 
 impl Pipeline {
@@ -51,7 +52,7 @@ impl Pipeline {
             true,
             true,
             Self::shader(device),
-            false,
+            0,
         )
     }
     pub fn shared(&self) -> &crate::gpu::Shared {
@@ -81,7 +82,7 @@ impl Pipeline {
             bidirectional,
             false,
             Self::shader(device),
-            false,
+            0,
         )
     }
 
@@ -99,7 +100,7 @@ impl Pipeline {
                     self.bidirectional,
                     true,
                     self.shader.clone(),
-                    false,
+                    0,
                 )
             })
             .clone()
@@ -150,7 +151,39 @@ impl Pipeline {
                 self.bidirectional,
                 self.footprint,
                 shader,
-                true,
+                1,
+            )
+        })
+    }
+
+    /// Precompile the optional homogeneous plane projection pipeline.
+    pub fn prewarm_projective(&self) {
+        let _ = self.projective();
+    }
+    fn projective(&self) -> &Self {
+        self.projective_variant.get_or_init(|| {
+            let shader = self
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("Windfoil projective coverage"),
+                    source: wgpu::ShaderSource::Wgsl(
+                        std::format!(
+                            "{}{}{}",
+                            include_str!("../../native/transforms.wgsl"),
+                            include_str!("../../native/windfoil.wgsl"),
+                            include_str!("../../native/windfoil_projective.wgsl")
+                        )
+                        .into(),
+                    ),
+                });
+            Self::create(
+                &self.device,
+                self.format,
+                &self.shared,
+                self.bidirectional,
+                self.footprint,
+                shader,
+                2,
             )
         })
     }
@@ -162,7 +195,7 @@ impl Pipeline {
         bidirectional: bool,
         footprint: bool,
         shader: wgpu::ShaderModule,
-        affine: bool,
+        mode: u8,
     ) -> Self {
         let entries: [wgpu::BindGroupLayoutEntry; 3] =
             core::array::from_fn(|i| wgpu::BindGroupLayoutEntry {
@@ -187,16 +220,16 @@ impl Pipeline {
             label: Some("Windfoil layout"),
             entries: &entries,
         });
-        let affine_layout = affine.then(|| {
+        let affine_layout = (mode != 0).then(|| {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("Windfoil affine placement"),
                 entries: &[wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(32),
+                        min_binding_size: wgpu::BufferSize::new(if mode == 2 { 144 } else { 32 }),
                     },
                     count: None,
                 }],
@@ -216,7 +249,9 @@ impl Pipeline {
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
-                entry_point: Some(if affine {
+                entry_point: Some(if mode == 2 {
+                    "vertex_projective"
+                } else if mode == 1 {
                     "vertex_affine"
                 } else {
                     "vertex_main"
@@ -233,7 +268,9 @@ impl Pipeline {
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: Some(if affine {
+                entry_point: Some(if mode == 2 {
+                    "fragment_projective"
+                } else if mode == 1 {
                     "fragment_affine"
                 } else {
                     "fragment_main"
@@ -268,6 +305,7 @@ impl Pipeline {
             footprint,
             text: Arc::new(OnceLock::new()),
             affine_variant: Arc::new(OnceLock::new()),
+            projective_variant: Arc::new(OnceLock::new()),
             affine_layout,
         }
     }
@@ -302,10 +340,10 @@ impl From<CapacityError> for CoreError {
 }
 
 /// Retained instance storage plus one uploaded outline source.
-struct AffineState {
+struct PlacementState<const N: usize> {
     buffer: wgpu::Buffer,
     binding: wgpu::BindGroup,
-    bytes: [u8; 32],
+    bytes: [u8; N],
     enabled: bool,
 }
 pub(crate) struct Analytic {
@@ -320,8 +358,9 @@ pub(crate) struct Analytic {
     coverage_gamma: f32,
     transform_binding: wgpu::BindGroup,
     transformed: bool,
-    affine: Option<AffineState>,
+    affine: Option<PlacementState<32>>,
     affine_dirty: bool,
+    projective: Option<PlacementState<144>>,
 }
 
 fn storage(device: &wgpu::Device, label: &str, bytes: &[u8]) -> wgpu::Buffer {
@@ -385,6 +424,7 @@ impl Analytic {
             transformed: false,
             affine: None,
             affine_dirty: false,
+            projective: None,
             viewport,
             binding,
             instances,
@@ -660,7 +700,7 @@ impl Analytic {
                         resource: buffer.as_entire_binding(),
                     }],
                 });
-            self.affine = Some(AffineState {
+            self.affine = Some(PlacementState {
                 buffer,
                 binding,
                 bytes: [0; 32],
@@ -678,8 +718,75 @@ impl Analytic {
         Ok(32)
     }
 
+    pub fn set_projective(
+        &mut self,
+        queue: &wgpu::Queue,
+        placement: Option<(
+            [[f32; 3]; 4],
+            Option<(crate::gpu::TransformId, [[f32; 3]; 4])>,
+        )>,
+    ) -> Result<u64, CoreError> {
+        let Some((camera, selected)) = placement else {
+            if let Some(state) = &mut self.projective {
+                self.affine_dirty |= state.enabled;
+                state.enabled = false;
+            }
+            return Ok(0);
+        };
+        let chosen = selected.map_or(camera, |(_, m)| m);
+        let mut bytes = [0u8; 144];
+        bytes[..4].copy_from_slice(&selected.map_or(0, |(id, _)| id.0).to_le_bytes());
+        bytes[4..8].copy_from_slice(&u32::from(selected.is_some()).to_le_bytes());
+        for (index, row) in [camera, chosen].iter().flatten().enumerate() {
+            for (col, value) in row.iter().enumerate() {
+                if !value.is_finite() {
+                    return Err(CoreError::InvalidGeometry);
+                }
+                let start = 16 + index * 16 + col * 4;
+                bytes[start..start + 4].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        if self.projective.is_none() {
+            let pipeline = self.pipeline.projective();
+            let buffer = pipeline.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("retained projective placement"),
+                size: 144,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let binding = pipeline
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("retained projective placement"),
+                    layout: pipeline.affine_layout.as_ref().unwrap(),
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: buffer.as_entire_binding(),
+                    }],
+                });
+            self.projective = Some(PlacementState {
+                buffer,
+                binding,
+                bytes: [0; 144],
+                enabled: false,
+            });
+        }
+        let state = self.projective.as_mut().unwrap();
+        self.affine_dirty |= !state.enabled || state.bytes != bytes;
+        state.enabled = true;
+        if state.bytes == bytes {
+            return Ok(0);
+        }
+        queue.write_buffer(&state.buffer, 0, &bytes);
+        state.bytes = bytes;
+        Ok(144)
+    }
+
     pub fn damage(&self) -> Damage {
-        if self.affine_dirty || self.affine.as_ref().is_some_and(|a| a.enabled) {
+        if self.affine_dirty
+            || self.affine.as_ref().is_some_and(|a| a.enabled)
+            || self.projective.as_ref().is_some_and(|a| a.enabled)
+        {
             return Damage::Full;
         }
         self.instances.damage()
@@ -697,7 +804,10 @@ impl Analytic {
             return;
         }
         let affine = self.affine.as_ref().filter(|state| state.enabled);
-        let pipeline = if affine.is_some() {
+        let projective = self.projective.as_ref().filter(|state| state.enabled);
+        let pipeline = if projective.is_some() {
+            self.pipeline.projective()
+        } else if affine.is_some() {
             self.pipeline.affine()
         } else {
             &self.pipeline
@@ -705,7 +815,9 @@ impl Analytic {
         pass.set_pipeline(&pipeline.pipeline);
         pass.set_bind_group(0, &self.binding, &[]);
         pass.set_bind_group(1, &self.transform_binding, &[]);
-        if let Some(state) = affine {
+        if let Some(state) = projective {
+            pass.set_bind_group(2, &state.binding, &[]);
+        } else if let Some(state) = affine {
             pass.set_bind_group(2, &state.binding, &[]);
         }
         pass.set_vertex_buffer(0, self.instances.buffer().slice(..));

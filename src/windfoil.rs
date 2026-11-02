@@ -535,7 +535,9 @@ fn bands(pieces: &[Curve], b: [f32; 4]) -> (Vec<BandedCurve>, Vec<[u32; 5]>, f32
             let q = pieces[i];
             xmin = xmin.min(q.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min));
             xmaxv = xmaxv.max(q.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max));
-            if q[0][1] != q[1][1] || q[0][1] != q[2][1] {
+            // Horizontal edges acquire area under camera rotation/projection.
+            // Keep the complete contour; source-space coverage integrates them to zero.
+            {
                 cs.push(BandedCurve {
                     points: q,
                     first_row: band_index(
@@ -775,6 +777,23 @@ impl Renderer {
     }
 
     /// Region changed by the latest prepare, for hosts that redraw partially.
+    /// Retain row-major source-to-screen X/Y/W rows plus a visible half-plane.
+    /// The fourth row is a source-space linear half-plane (positive is visible).
+    /// Screen clips stay fixed.
+    /// Bounds must remain in front of the horizon. Returns bytes uploaded.
+    pub fn set_projective(
+        &mut self,
+        queue: &wgpu::Queue,
+        placement: Option<(
+            [[f32; 3]; 4],
+            Option<(crate::gpu::TransformId, [[f32; 3]; 4])>,
+        )>,
+    ) -> Result<u64, WindfoilError> {
+        self.core
+            .set_projective(queue, placement)
+            .map_err(Into::into)
+    }
+
     pub fn upload_stats(&self) -> crate::gpu::stats::UploadStats {
         self.core.upload_stats()
     }

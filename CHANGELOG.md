@@ -141,3 +141,10 @@ All notable changes are documented here. The project follows Semantic Versioning
 
 - Initial allocation-free UI, layout, panels, overlays, text editing, wgpu rendering,
   Windfoil vector rendering, and native studio demo.
+
+## Retained projective vector placement
+
+- Add optional source-to-screen homogeneous plane placement with a visible half-plane and an independent selected TransformId override.
+- Keep horizontal outline edges: camera rotation gives them screen-space area even when source-space integration is zero.
+- Integrate projected rational quadratics in screen space, splitting at pixel boundary roots before eight-point Gauss quadrature. Keep ordinary, text, and affine pipelines separate.
+- Share and prewarm the optional pipeline; unchanged camera parameters do not upload or re-encode instances.
