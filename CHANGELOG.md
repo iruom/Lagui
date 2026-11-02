@@ -4,6 +4,12 @@ All notable changes are documented here. The project follows Semantic Versioning
 
 ## Unreleased
 
+- Add `windfoil::Renderer::set_affine` for retained rotation, nonuniform scale,
+  shear and reflection of an instance transform group. Update a 32-byte uniform
+  without re-encoding outlines or placements. Keep the ordinary/text pipelines
+  unchanged; lazily create an affine specialization with analytic parallelogram
+  pixel integration. Screen clipping is preserved and damage is conservative.
+
 - Share the Windfoil shader module between vector and text specializations,
   avoiding duplicate WGSL parsing and validation on the first text renderer.
 

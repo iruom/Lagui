@@ -38,6 +38,8 @@ pub struct Pipeline {
     bidirectional: bool,
     footprint: bool,
     text: Arc<OnceLock<Pipeline>>,
+    affine_variant: Arc<OnceLock<Pipeline>>,
+    affine_layout: Option<wgpu::BindGroupLayout>,
 }
 
 impl Pipeline {
@@ -49,6 +51,7 @@ impl Pipeline {
             true,
             true,
             Self::shader(device),
+            false,
         )
     }
     pub fn shared(&self) -> &crate::gpu::Shared {
@@ -78,6 +81,7 @@ impl Pipeline {
             bidirectional,
             false,
             Self::shader(device),
+            false,
         )
     }
 
@@ -95,6 +99,7 @@ impl Pipeline {
                     self.bidirectional,
                     true,
                     self.shader.clone(),
+                    false,
                 )
             })
             .clone()
@@ -114,6 +119,42 @@ impl Pipeline {
         })
     }
 
+    /// Build the optional affine specialization before an interactive gesture.
+    /// Clones of this Pipeline share the same lazily prepared specialization.
+    pub fn prewarm_affine(&self) {
+        let _ = self.affine();
+    }
+    fn affine(&self) -> &Self {
+        if self.affine_layout.is_some() {
+            return self;
+        }
+        self.affine_variant.get_or_init(|| {
+            let shader = self
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("Windfoil affine analytic coverage"),
+                    source: wgpu::ShaderSource::Wgsl(
+                        std::format!(
+                            "{}{}{}",
+                            include_str!("../../native/transforms.wgsl"),
+                            include_str!("../../native/windfoil.wgsl"),
+                            include_str!("../../native/windfoil_affine.wgsl")
+                        )
+                        .into(),
+                    ),
+                });
+            Self::create(
+                &self.device,
+                self.format,
+                &self.shared,
+                self.bidirectional,
+                self.footprint,
+                shader,
+                true,
+            )
+        })
+    }
+
     fn create(
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
@@ -121,6 +162,7 @@ impl Pipeline {
         bidirectional: bool,
         footprint: bool,
         shader: wgpu::ShaderModule,
+        affine: bool,
     ) -> Self {
         let entries: [wgpu::BindGroupLayoutEntry; 3] =
             core::array::from_fn(|i| wgpu::BindGroupLayoutEntry {
@@ -145,9 +187,28 @@ impl Pipeline {
             label: Some("Windfoil layout"),
             entries: &entries,
         });
+        let affine_layout = affine.then(|| {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("Windfoil affine placement"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(32),
+                    },
+                    count: None,
+                }],
+            })
+        });
+        let mut layouts = std::vec![Some(&layout), Some(&shared.transforms)];
+        if let Some(layout) = &affine_layout {
+            layouts.push(Some(layout));
+        }
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Windfoil pipeline layout"),
-            bind_group_layouts: &[Some(&layout), Some(&shared.transforms)],
+            bind_group_layouts: &layouts,
             immediate_size: 0,
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -155,7 +216,11 @@ impl Pipeline {
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
-                entry_point: Some("vertex_main"),
+                entry_point: Some(if affine {
+                    "vertex_affine"
+                } else {
+                    "vertex_main"
+                }),
                 compilation_options: Default::default(),
                 buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: STRIDE as u64,
@@ -168,7 +233,11 @@ impl Pipeline {
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: Some("fragment_main"),
+                entry_point: Some(if affine {
+                    "fragment_affine"
+                } else {
+                    "fragment_main"
+                }),
                 compilation_options: wgpu::PipelineCompilationOptions {
                     constants: &[
                         ("bidirectional", if bidirectional { 1. } else { 0. }),
@@ -198,6 +267,8 @@ impl Pipeline {
             bidirectional,
             footprint,
             text: Arc::new(OnceLock::new()),
+            affine_variant: Arc::new(OnceLock::new()),
+            affine_layout,
         }
     }
 }
@@ -231,6 +302,12 @@ impl From<CapacityError> for CoreError {
 }
 
 /// Retained instance storage plus one uploaded outline source.
+struct AffineState {
+    buffer: wgpu::Buffer,
+    binding: wgpu::BindGroup,
+    bytes: [u8; 32],
+    enabled: bool,
+}
 pub(crate) struct Analytic {
     pipeline: Pipeline,
     viewport: wgpu::Buffer,
@@ -243,6 +320,8 @@ pub(crate) struct Analytic {
     coverage_gamma: f32,
     transform_binding: wgpu::BindGroup,
     transformed: bool,
+    affine: Option<AffineState>,
+    affine_dirty: bool,
 }
 
 fn storage(device: &wgpu::Device, label: &str, bytes: &[u8]) -> wgpu::Buffer {
@@ -304,6 +383,8 @@ impl Analytic {
             pipeline: pipeline.clone(),
             transform_binding: pipeline.shared.identity.clone(),
             transformed: false,
+            affine: None,
+            affine_dirty: false,
             viewport,
             binding,
             instances,
@@ -539,7 +620,68 @@ impl Analytic {
         self.upload_stats
     }
 
+    pub fn set_affine(
+        &mut self,
+        queue: &wgpu::Queue,
+        placement: Option<(crate::gpu::TransformId, [f32; 6])>,
+    ) -> Result<u64, CoreError> {
+        let Some((target, matrix)) = placement else {
+            self.affine_dirty = self.affine.as_mut().is_some_and(|state| {
+                let old = state.enabled;
+                state.enabled = false;
+                old
+            });
+            return Ok(0);
+        };
+        if matrix.iter().any(|v| !v.is_finite()) {
+            return Err(CoreError::InvalidGeometry);
+        }
+        let mut bytes = [0u8; 32];
+        for (i, value) in matrix.iter().enumerate() {
+            bytes[i * 4..i * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        bytes[24..28].copy_from_slice(&target.0.to_le_bytes());
+        bytes[28..32].copy_from_slice(&1u32.to_le_bytes());
+        if self.affine.is_none() {
+            let pipeline = self.pipeline.affine();
+            let buffer = pipeline.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("retained affine placement"),
+                size: 32,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let binding = pipeline
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("retained affine placement"),
+                    layout: pipeline.affine_layout.as_ref().unwrap(),
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: buffer.as_entire_binding(),
+                    }],
+                });
+            self.affine = Some(AffineState {
+                buffer,
+                binding,
+                bytes: [0; 32],
+                enabled: false,
+            });
+        }
+        let state = self.affine.as_mut().unwrap();
+        self.affine_dirty = !state.enabled || state.bytes != bytes;
+        state.enabled = true;
+        if state.bytes == bytes {
+            return Ok(0);
+        }
+        queue.write_buffer(&state.buffer, 0, &bytes);
+        state.bytes = bytes;
+        Ok(32)
+    }
+
     pub fn damage(&self) -> Damage {
+        if self.affine_dirty || self.affine.as_ref().is_some_and(|a| a.enabled) {
+            return Damage::Full;
+        }
         self.instances.damage()
     }
 
@@ -554,9 +696,18 @@ impl Analytic {
         if start >= end {
             return;
         }
-        pass.set_pipeline(&self.pipeline.pipeline);
+        let affine = self.affine.as_ref().filter(|state| state.enabled);
+        let pipeline = if affine.is_some() {
+            self.pipeline.affine()
+        } else {
+            &self.pipeline
+        };
+        pass.set_pipeline(&pipeline.pipeline);
         pass.set_bind_group(0, &self.binding, &[]);
         pass.set_bind_group(1, &self.transform_binding, &[]);
+        if let Some(state) = affine {
+            pass.set_bind_group(2, &state.binding, &[]);
+        }
         pass.set_vertex_buffer(0, self.instances.buffer().slice(..));
         pass.draw(0..6, start..end);
     }

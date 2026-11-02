@@ -762,6 +762,18 @@ impl Renderer {
         self.core.set_coverage_gamma(gamma);
     }
 
+    /// Apply a retained source-space affine matrix to instances sharing `target`.
+    /// Coefficients are [xx, yx, xy, yy, tx, ty]. Screen clips remain unchanged.
+    /// Does not re-encode instances or outlines; returns bytes written (0 or 32).
+    /// Pass None to restore the ordinary pipeline. Affine damage is conservative.
+    pub fn set_affine(
+        &mut self,
+        queue: &wgpu::Queue,
+        placement: Option<(crate::gpu::TransformId, [f32; 6])>,
+    ) -> Result<u64, WindfoilError> {
+        self.core.set_affine(queue, placement).map_err(Into::into)
+    }
+
     /// Region changed by the latest prepare, for hosts that redraw partially.
     pub fn upload_stats(&self) -> crate::gpu::stats::UploadStats {
         self.core.upload_stats()

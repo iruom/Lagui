@@ -263,8 +263,7 @@ fn perceptual_coverage(coverage: f32, color: vec4f) -> f32 {
     return clamp((blended - ld) / (ls - ld), 0.0, 1.0);
 }
 
-@fragment fn fragment_main(v:Vertex)->@location(0) vec4f {
-    let pixel=max(fwidth(v.rc),vec2f(1e-9));
+fn windfoil_pixel(v:Vertex,pixel:vec2f)->vec4f {
     let extent=v.bbox.zw-v.bbox.xy;
     var area: f32;
     if all(pixel*GUARD_PX>=extent) {
@@ -274,4 +273,8 @@ fn perceptual_coverage(coverage: f32, color: vec4f) -> f32 {
     }
     let coverage=clamp(abs(area)/(pixel.x*pixel.y),0.0,1.0);
     return v.color*perceptual_coverage(coverage,v.color);
+}
+
+@fragment fn fragment_main(v:Vertex)->@location(0) vec4f {
+    return windfoil_pixel(v,max(fwidth(v.rc),vec2f(1e-9)));
 }
