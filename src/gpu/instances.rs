@@ -215,7 +215,7 @@ impl InstanceBuffer {
         uniforms: [u8; 16],
         bounds: impl Fn(&[u8], bool) -> Option<Rect>,
     ) {
-        let start = std::time::Instant::now();
+        let start = web_time::Instant::now();
         let stride = self.stride;
         let bytes_written = core::cell::Cell::new(0u64);
         let writes = core::cell::Cell::new(0u64);
