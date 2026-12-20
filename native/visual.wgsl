@@ -7,7 +7,7 @@ struct Vertex {
     @location(1) local: vec2f,
     @location(2) @interpolate(flat) extent: vec2f,
     @location(3) @interpolate(flat) color: vec4f,
-    @location(4) @interpolate(flat) params: vec3f,
+    @location(4) @interpolate(flat) params: vec4f,
     @location(5) @interpolate(flat) inner_color: vec4f,
     @location(6) @interpolate(flat) shape_bounds: vec4f,
     @location(7) @interpolate(flat) shadow_color: vec4f,
@@ -57,6 +57,36 @@ fn rounded_box_shadow(point: vec2f, half: vec2f, corner: f32, sigma: f32) -> f32
     return value;
 }
 
+fn paint_kind(code: f32) -> u32 {
+    return u32(code) & 15u;
+}
+
+// The color a painted fill shows at `local`, from its shape's top left, or
+// nothing where a linear run leaves the shape bare. `second` and `numbers`
+// are what the paint carries in the interior color and the shadow.
+fn paint_color(code: f32, local: vec2f, extent: vec2f, first: vec4f, second: vec4f, numbers: vec4f) -> vec4f {
+    let flags = u32(code);
+    switch flags & 15u {
+        case 1u: {
+            let start = numbers.xy * extent;
+            let span = numbers.zw * extent - start;
+            let t = dot(local - start, span) / max(dot(span, span), 1e-12);
+            // Half-open, so a pixel between two runs is shaded by exactly one.
+            if (t < 0 && (flags & 16u) == 0u) || (t >= 1 && (flags & 32u) == 0u) {
+                return vec4f(0);
+            }
+            return mix(first, second, clamp(t, 0, 1));
+        }
+        case 2u: {
+            let cell = vec2i(floor(local / max(numbers.x, 1e-6)));
+            return select(second, first, ((cell.x + cell.y) & 1) == 0);
+        }
+        default: {
+            return first;
+        }
+    }
+}
+
 fn has_shadow(color: vec4f) -> bool {
     return any(color != vec4f(0));
 }
@@ -69,16 +99,17 @@ fn has_shadow(color: vec4f) -> bool {
     @location(3) inner_color: vec4f,
     @location(4) shadow_color: vec4f,
     @location(5) local_shadow: vec4f,
-    // radius, stroke width (negative fills), corner smoothing
-    @location(6) local_params: vec3f,
+    // radius, stroke width (negative fills), corner smoothing, paint
+    @location(6) local_params: vec4f,
     @location(7) transform_id: u32,
 ) -> Vertex {
     let entry=transforms[transform_id];
     let t = entry.placement;
     let clip=transformed_clip(raw_clip,entry);
     let shape_bounds = vec4f(local_bounds.xy * t.z + t.xy, local_bounds.zw * t.z);
-    let shadow = local_shadow * t.z;
-    let params = vec3f(local_params.xy * t.z, local_params.z);
+    // A linear paint's points are fractions of the shape: they do not scale.
+    let shadow = select(local_shadow * t.z, local_shadow, paint_kind(local_params.w) == 1u);
+    let params = vec4f(local_params.xy * t.z, local_params.zw);
     let corners = array<vec2f, 6>(
         vec2f(0,0), vec2f(1,0), vec2f(0,1),
         vec2f(0,1), vec2f(1,0), vec2f(1,1));
@@ -112,6 +143,9 @@ fn has_shadow(color: vec4f) -> bool {
     let outer_distance = rounded_distance(centered, in.extent, radius, smoothing);
     let outer_coverage = clamp(0.5 - outer_distance * scale, 0, 1);
     var base = in.color * outer_coverage;
+    if paint_kind(in.params.w) != 0u {
+        return paint_color(in.params.w, in.local, in.extent, in.color, in.inner_color, in.shadow) * outer_coverage;
+    }
     if stroke >= 0 {
         let width = min(stroke, min(in.extent.x, in.extent.y) * 0.5);
         let inner_extent = in.extent - 2 * width;

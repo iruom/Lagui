@@ -183,7 +183,7 @@ impl UnifiedRenderer {
         let result = (|| {
             for item in items {
                 let (kind, range, source, stride) = match item {
-                    Item::Visual(r) => (0, r, visuals.encoded(), 80),
+                    Item::Visual(r) => (0, r, visuals.encoded(), super::VISUAL_STRIDE),
                     Item::Outline(r) => (1, r, outlines.encoded(), 80),
                     Item::Emoji(r) => (2, r, emoji.encoded(), 48),
                 };

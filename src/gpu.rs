@@ -129,8 +129,22 @@ impl GpuCanvas {
 }
 
 /// Bytes per prepared visual: shape and clip rectangles, half-float colors and
-/// shadow, then corner parameters. Draw bounds are derived on the GPU.
-const VISUAL_STRIDE: usize = 80;
+/// shadow, then corner parameters and paint. Draw bounds are derived on the GPU.
+/// A painted fill has no interior or shadow, so its paint rides in theirs:
+/// the second color where the interior's is, the paint's numbers where the
+/// shadow's are.
+pub(crate) const VISUAL_STRIDE: usize = 84;
+
+/// What `params.w` says to the shader: the paint, and for a linear one
+/// whether it reaches past its ends.
+fn paint_code(paint: &crate::visual::Paint) -> f32 {
+    use crate::visual::Paint;
+    match *paint {
+        Paint::Solid => 0.,
+        Paint::Linear { before, after, .. } => (1 + 16 * before as u32 + 32 * after as u32) as f32,
+        Paint::Checker { .. } => 2.,
+    }
+}
 
 /// Rounded and clipped UI primitive renderer used by the full studio demo.
 ///
@@ -220,7 +234,7 @@ impl VisualRenderer {
                     step_mode: wgpu::VertexStepMode::Instance,
                     attributes: &wgpu::vertex_attr_array![
                         0 => Float32x4, 1 => Float32x4, 2 => Float16x4, 3 => Float16x4,
-                        4 => Float16x4, 5 => Float16x4, 6 => Float32x3, 7 => Uint32
+                        4 => Float16x4, 5 => Float16x4, 6 => Float32x4, 7 => Uint32
                     ],
                 })],
             },
@@ -315,7 +329,7 @@ impl VisualRenderer {
         let margin = 1. / scale_factor;
         self.instances
             .commit_bounds(queue, &self.viewport, uniforms, |bytes, old| {
-                let id = TransformId(u32::from_le_bytes(bytes[76..80].try_into().unwrap()));
+                let id = TransformId(u32::from_le_bytes(bytes[80..84].try_into().unwrap()));
                 let transform = transforms
                     .and_then(|t| if old { t.previous(id) } else { t.get(id) })
                     .unwrap_or_default();
@@ -358,18 +372,23 @@ impl VisualRenderer {
                 clip.width,
                 clip.height,
             ];
-            let params = [visual.radius, visual.stroke_width, visual.corner_smoothing];
-            let shadow = [
-                visual.shadow_offset[0],
-                visual.shadow_offset[1],
-                visual.shadow_blur,
-                visual.shadow_spread,
-            ];
+            use crate::visual::Paint;
+            let painted = visual.stroke_width < 0. && visual.shadow_color == [0.; 4];
+            let paint = if painted { visual.paint } else { Paint::Solid };
+            let params = [visual.radius, visual.stroke_width, visual.corner_smoothing, paint_code(&paint)];
+            let (inner_color, shadow) = match paint {
+                Paint::Solid => (
+                    visual.inner_color,
+                    [visual.shadow_offset[0], visual.shadow_offset[1], visual.shadow_blur, visual.shadow_spread],
+                ),
+                Paint::Linear { from, to, end, .. } => (end, [from[0], from[1], to[0], to[1]]),
+                Paint::Checker { other, cell } => (other, [cell, 0., 0., 0.]),
+            };
             if rects
                 .iter()
                 .chain(&params)
                 .chain(&visual.color)
-                .chain(&visual.inner_color)
+                .chain(&inner_color)
                 .chain(&visual.shadow_color)
                 .chain(&shadow)
                 .any(|v| !v.is_finite())
@@ -378,7 +397,7 @@ impl VisualRenderer {
             }
             instances::push_f32(bytes, &rects);
             instances::push_f16x4(bytes, visual.color);
-            instances::push_f16x4(bytes, visual.inner_color);
+            instances::push_f16x4(bytes, inner_color);
             instances::push_f16x4(bytes, visual.shadow_color);
             instances::push_f16x4(bytes, shadow);
             instances::push_f32(bytes, &params);

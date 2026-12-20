@@ -7,7 +7,7 @@ struct UnifiedVertex {
  @location(1) local:vec2f,
  @location(2) @interpolate(flat) extent:vec2f,
  @location(3) @interpolate(flat) color:vec4f,
- @location(4) @interpolate(flat) params:vec3f,
+ @location(4) @interpolate(flat) params:vec4f,
  @location(5) @interpolate(flat) inner_color:vec4f,
  @location(6) @interpolate(flat) shape_bounds:vec4f,
  @location(7) @interpolate(flat) shadow_color:vec4f,
@@ -27,7 +27,7 @@ fn h4(o:u32)->vec4f {return vec4f(unpack2x16float(records[o]),unpack2x16float(re
  var out:UnifiedVertex;out.kind=kind;
  switch kind {
  case 0u: {
- let v=visual_vertex(vertex,f4(o),f4(o+4u),h4(o+8u),h4(o+10u),h4(o+12u),h4(o+14u),f4(o+16u).xyz,records[o+19u]);
+ let v=visual_vertex(vertex,f4(o),f4(o+4u),h4(o+8u),h4(o+10u),h4(o+12u),h4(o+14u),f4(o+16u),records[o+20u]);
  out.position=v.position;out.logical=v.logical;out.local=v.local;out.extent=v.extent;out.color=v.color;out.params=v.params;out.inner_color=v.inner_color;out.shape_bounds=v.shape_bounds;out.shadow_color=v.shadow_color;out.shadow=v.shadow;
  }
  case 1u: {

@@ -53,6 +53,45 @@ impl DropShadow {
     }
 }
 
+/// How a fill colors what it covers. Built in, so that every fill stays one
+/// draw of one pipeline; a new way to paint is a new variant, and a later fill
+/// over an earlier one lays one paint over another (a noise over a gradient).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Paint {
+    /// `color` everywhere.
+    #[default]
+    Solid,
+    /// `color` at `from`, `end` at `to`, mixed along the line between them.
+    /// Points are fractions of the shape bounds: `[0, 0]` is its top left,
+    /// `[1, 1]` its bottom right. Past `from` the fill shows `color` only when
+    /// `before`, and past `to` it shows `end` only when `after`; otherwise it
+    /// leaves that part bare, so that runs of these lay one gradient through
+    /// many stops ([`VisualList::fill_gradient`]).
+    Linear {
+        from: [f32; 2],
+        to: [f32; 2],
+        /// Linear, premultiplied RGBA.
+        end: [f32; 4],
+        before: bool,
+        after: bool,
+    },
+    /// Squares `cell` logical pixels wide from the shape's top left,
+    /// alternating `color` (the first) and `other`.
+    Checker {
+        /// Linear, premultiplied RGBA.
+        other: [f32; 4],
+        cell: f32,
+    },
+}
+
+/// A color at a place along a gradient, `0` at its start and `1` at its end.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GradientStop {
+    pub at: f32,
+    /// Linear, premultiplied RGBA.
+    pub color: [f32; 4],
+}
+
 /// A clipped, antialiased rounded rectangle in logical pixels.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -69,7 +108,8 @@ pub struct Visual {
     pub stroke_width: f32,
     /// `0.0` is a circular rounded corner and `1.0` is maximally smoothed.
     pub corner_smoothing: f32,
-    pub _padding: f32,
+    /// How a fill is colored. An outline, or a fill with a shadow, is solid.
+    pub paint: Paint,
     /// Linear, premultiplied RGBA used inside an outline.
     pub inner_color: [f32; 4],
     /// Mathematical shape bounds. `bounds` may be larger to rasterize a shadow.
@@ -90,7 +130,7 @@ impl Default for Visual {
             radius: 0.,
             stroke_width: -1.,
             corner_smoothing: 0.,
-            _padding: 0.,
+            paint: Paint::Solid,
             inner_color: [0.; 4],
             shape_bounds: Rect::default(),
             shadow_color: [0.; 4],
@@ -298,7 +338,7 @@ impl<'a> VisualList<'a> {
             radius: corner.radius,
             corner_smoothing: corner.smoothing.clamp(0., 1.),
             stroke_width: -1.,
-            _padding: 0.,
+            paint: Paint::Solid,
             inner_color: [0.; 4],
             shadow_color: shadow.color,
             shadow_offset: shadow.offset,
@@ -306,6 +346,63 @@ impl<'a> VisualList<'a> {
             shadow_spread: shadow.spread,
         };
         self.len += 1;
+        Ok(())
+    }
+
+    /// Fill `bounds` with `paint`, starting from `color`.
+    pub fn fill_paint(
+        &mut self,
+        bounds: Rect,
+        color: [f32; 4],
+        paint: Paint,
+        corner: CornerStyle,
+        clip: Rect,
+    ) -> Result<(), CapacityExceeded> {
+        if bounds.width <= 0. || bounds.height <= 0. {
+            return Ok(());
+        }
+        self.fill_styled(bounds, color, corner, None, clip)?;
+        self.storage.as_mut_slice()[self.len - 1].paint = paint;
+        Ok(())
+    }
+
+    /// Fill `bounds` with a gradient from `from` to `to` (fractions of
+    /// `bounds`, as in [`Paint::Linear`]) through `stops`, in order. Before
+    /// the first stop it shows the first color, after the last the last.
+    /// Each stop to the next is one command, all over the whole shape, so
+    /// corners and edges stay whole; two stops at one place make a sharp step.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_gradient(
+        &mut self,
+        bounds: Rect,
+        from: [f32; 2],
+        to: [f32; 2],
+        stops: &[GradientStop],
+        corner: CornerStyle,
+        clip: Rect,
+    ) -> Result<(), CapacityExceeded> {
+        let Some(last) = stops.last() else {
+            return Ok(());
+        };
+        let along = |at: f32| [from[0] + (to[0] - from[0]) * at, from[1] + (to[1] - from[1]) * at];
+        let runs = stops.windows(2).filter(|pair| pair[1].at > pair[0].at).count();
+        if runs == 0 || from == to {
+            return self.fill_styled(bounds, last.color, corner, None, clip);
+        }
+        let checkpoint = self.checkpoint();
+        for (run, pair) in stops.windows(2).filter(|pair| pair[1].at > pair[0].at).enumerate() {
+            let paint = Paint::Linear {
+                from: along(pair[0].at),
+                to: along(pair[1].at),
+                end: pair[1].color,
+                before: run == 0,
+                after: run + 1 == runs,
+            };
+            if let Err(error) = self.fill_paint(bounds, pair[0].color, paint, corner, clip) {
+                self.rollback(checkpoint);
+                return Err(error);
+            }
+        }
         Ok(())
     }
 
@@ -392,7 +489,7 @@ impl<'a> VisualList<'a> {
             radius: corner.radius + expansion,
             corner_smoothing: corner.smoothing.clamp(0., 1.),
             stroke_width: width,
-            _padding: 0.,
+            paint: Paint::Solid,
             inner_color,
             shadow_color: [0.; 4],
             shadow_offset: [0.; 2],
@@ -419,11 +516,20 @@ impl<'a> VisualList<'a> {
     pub fn fade_since(&mut self, start: usize, opacity: f32) {
         let opacity = opacity.clamp(0., 1.);
         for visual in self.storage.as_mut_slice()[start.min(self.len)..self.len].iter_mut() {
+            let second = match &mut visual.paint {
+                Paint::Solid => None,
+                Paint::Linear { end, .. } => Some(end),
+                Paint::Checker { other, .. } => Some(other),
+            };
             for color in [
-                &mut visual.color,
-                &mut visual.inner_color,
-                &mut visual.shadow_color,
-            ] {
+                Some(&mut visual.color),
+                Some(&mut visual.inner_color),
+                Some(&mut visual.shadow_color),
+                second,
+            ]
+            .into_iter()
+            .flatten()
+            {
                 *color = color.map(|channel| channel * opacity);
             }
         }
