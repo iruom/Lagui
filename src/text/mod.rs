@@ -220,6 +220,9 @@ pub struct Font {
     id: u64,
     units: f32,
     shaper: harfrust::ShaperData,
+    /// The weight a variable font is drawn at; none: its default.
+    weight: Option<f32>,
+    instance: Option<harfrust::ShaperInstance>,
     metrics: FontMetrics,
     glyphs: HashMap<u16, Option<Glyph>>,
     curves: Vec<BandedCurve>,
@@ -241,12 +244,40 @@ impl Font {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             units,
             shaper,
+            weight: None,
+            instance: None,
             metrics,
             glyphs: HashMap::new(),
             curves: Vec::new(),
             bands: Vec::new(),
         })
     }
+    /// The font at `weight` on its `wght` axis, when it is variable; a font
+    /// without the axis is as [`Font::new`] gives it.
+    pub fn with_weight(bytes: Vec<u8>, face_index: u32, weight: f32) -> Result<Self, TextError> {
+        let mut font = Self::new(bytes, face_index)?;
+        let mut face =
+            ttf_parser::Face::parse(&font.bytes, font.index).map_err(|_| TextError::InvalidFont)?;
+        if face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), weight).is_some() {
+            font.metrics = metrics(&face, font.units);
+            let reference = harfrust::FontRef::from_index(&font.bytes, font.index)
+                .map_err(|_| TextError::InvalidFont)?;
+            font.instance = Some(harfrust::ShaperInstance::from_variations(&reference, [("wght", weight)]));
+            font.weight = Some(weight);
+        }
+        Ok(font)
+    }
+
+    /// The face to read outlines from, at the weight it is drawn at.
+    fn face(&self) -> Result<ttf_parser::Face<'_>, TextError> {
+        let mut face =
+            ttf_parser::Face::parse(&self.bytes, self.index).map_err(|_| TextError::InvalidFont)?;
+        if let Some(weight) = self.weight {
+            face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), weight);
+        }
+        Ok(face)
+    }
+
     pub fn metrics(&self) -> FontMetrics {
         self.metrics
     }
@@ -279,6 +310,7 @@ impl Font {
         let shaped = self
             .shaper
             .shaper(&reference)
+            .instance(self.instance.as_ref())
             .build()
             .shape(buffer, Default::default());
         let mut glyphs = Vec::with_capacity(shaped.len());
@@ -339,8 +371,7 @@ impl Font {
         if let Some(g) = self.glyphs.get(&id) {
             return Ok(*g);
         }
-        let face =
-            ttf_parser::Face::parse(&self.bytes, self.index).map_err(|_| TextError::InvalidFont)?;
+        let face = self.face()?;
         let mut outline = Outline::new(face.units_per_em());
         let bounded = face.outline_glyph(ttf_parser::GlyphId(id), &mut outline);
         if outline.failed {
