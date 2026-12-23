@@ -30,7 +30,7 @@ impl RetainedTarget {
             view_formats: &[],
         });
         let view = texture.create_view(&Default::default());
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let shader = crate::gpu::shader_module(device, wgpu::ShaderModuleDescriptor {
             label: Some("Lagui retained blit"),
             source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(
                 r#"
@@ -106,7 +106,7 @@ impl RetainedTarget {
             bind_group_layouts: &[],
             immediate_size: 0,
         });
-        let clear_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(r#"
+        let clear_shader = crate::gpu::shader_module(device, wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(r#"
 @vertex fn vs(@builtin(vertex_index) i:u32)->@builtin(position) vec4f { let p=array<vec2f,3>(vec2f(-1,-1),vec2f(3,-1),vec2f(-1,3)); return vec4f(p[i],0,1); }
 @fragment fn transparent()->@location(0) vec4f { return vec4f(0); }
 @fragment fn black()->@location(0) vec4f { return vec4f(0,0,0,1); }

@@ -208,7 +208,7 @@ impl Renderer {
                 },
             ],
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let shader = crate::gpu::shader_module(device, wgpu::ShaderModuleDescriptor {
             label: Some("fixed emoji shader"),
             source: wgpu::ShaderSource::Wgsl(crate::gpu::shaders::EMOJI.into()),
         });

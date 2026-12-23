@@ -107,7 +107,7 @@ impl Pipeline {
     }
 
     fn shader(device: &wgpu::Device) -> wgpu::ShaderModule {
-        device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        crate::gpu::shader_module(device, wgpu::ShaderModuleDescriptor {
             label: Some("Windfoil analytic coverage"),
             source: wgpu::ShaderSource::Wgsl(
                 std::format!(
@@ -130,9 +130,7 @@ impl Pipeline {
             return self;
         }
         self.affine_variant.get_or_init(|| {
-            let shader = self
-                .device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
+            let shader = crate::gpu::shader_module(&self.device, wgpu::ShaderModuleDescriptor {
                     label: Some("Windfoil affine analytic coverage"),
                     source: wgpu::ShaderSource::Wgsl(
                         std::format!(
@@ -162,9 +160,7 @@ impl Pipeline {
     }
     fn projective(&self) -> &Self {
         self.projective_variant.get_or_init(|| {
-            let shader = self
-                .device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
+            let shader = crate::gpu::shader_module(&self.device, wgpu::ShaderModuleDescriptor {
                     label: Some("Windfoil projective coverage"),
                     source: wgpu::ShaderSource::Wgsl(
                         std::format!(

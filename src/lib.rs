@@ -5,7 +5,7 @@
 //! geometry, [`visual::VisualList`] for painting, and [`platform`] to connect
 //! the core to an operating system. GPU and text support are feature-gated.
 #![no_std]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 #[cfg(feature = "alloc")]
 extern crate alloc;

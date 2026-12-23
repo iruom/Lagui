@@ -10,6 +10,8 @@ use std::ops::Range;
 pub mod emoji;
 pub(crate) mod instances;
 pub mod outlines;
+mod shader_module;
+pub use shader_module::shader_module;
 pub mod retained;
 pub mod stats;
 #[cfg(feature = "portable")]
@@ -178,7 +180,7 @@ impl VisualRenderer {
         let instances =
             instances::InstanceBuffer::new(device, "visual instances", VISUAL_STRIDE, capacity)
                 .map_err(|_| PrepareError::Capacity)?;
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let shader = shader_module(device, wgpu::ShaderModuleDescriptor {
             label: Some("Lagui rounded visuals"),
             source: wgpu::ShaderSource::Wgsl(
                 std::format!(
@@ -502,7 +504,7 @@ pub struct Renderer {
 impl Renderer {
     /// Accepts an existing device, allowing the application to share GPU resources.
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let shader = shader_module(device, wgpu::ShaderModuleDescriptor {
             label: Some("Lagui rectangles"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../native/quad.wgsl").into()),
         });

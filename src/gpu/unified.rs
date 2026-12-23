@@ -107,7 +107,7 @@ impl UnifiedRenderer {
         let indices = InstanceBuffer::new_storage(device, "unified indices", 4, 1)
             .map_err(|_| PrepareError::Capacity)?;
         let binding = bind(device, &layout, &records, &indices);
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let shader = crate::gpu::shader_module(device, wgpu::ShaderModuleDescriptor {
             label: Some("experimental unified UI"),
             source: wgpu::ShaderSource::Wgsl(shader().into()),
         });
