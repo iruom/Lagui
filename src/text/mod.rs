@@ -220,8 +220,9 @@ pub struct Font {
     id: u64,
     units: f32,
     shaper: harfrust::ShaperData,
-    /// The weight a variable font is drawn at; none: its default.
-    weight: Option<f32>,
+    /// Where a variable font is drawn on its axes; those not told are at
+    /// their defaults.
+    variations: Vec<(ttf_parser::Tag, f32)>,
     instance: Option<harfrust::ShaperInstance>,
     metrics: FontMetrics,
     glyphs: HashMap<u16, Option<Glyph>>,
@@ -244,7 +245,7 @@ impl Font {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             units,
             shaper,
-            weight: None,
+            variations: Vec::new(),
             instance: None,
             metrics,
             glyphs: HashMap::new(),
@@ -252,28 +253,37 @@ impl Font {
             bands: Vec::new(),
         })
     }
-    /// The font at `weight` on its `wght` axis, when it is variable; a font
-    /// without the axis is as [`Font::new`] gives it.
-    pub fn with_weight(bytes: Vec<u8>, face_index: u32, weight: f32) -> Result<Self, TextError> {
+    /// The font at `variations`, each the tag of an axis such as `wght` and
+    /// where on it; an axis the font lacks does nothing.
+    pub fn with_variations(
+        bytes: Vec<u8>,
+        face_index: u32,
+        variations: &[(&str, f32)],
+    ) -> Result<Self, TextError> {
         let mut font = Self::new(bytes, face_index)?;
-        let mut face =
-            ttf_parser::Face::parse(&font.bytes, font.index).map_err(|_| TextError::InvalidFont)?;
-        if face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), weight).is_some() {
-            font.metrics = metrics(&face, font.units);
+        font.variations = variations
+            .iter()
+            .map(|(tag, value)| (ttf_parser::Tag::from_bytes_lossy(tag.as_bytes()), *value))
+            .collect();
+        let face = font.face()?;
+        if face.is_variable() {
+            let metrics = metrics(&face, font.units);
             let reference = harfrust::FontRef::from_index(&font.bytes, font.index)
                 .map_err(|_| TextError::InvalidFont)?;
-            font.instance = Some(harfrust::ShaperInstance::from_variations(&reference, [("wght", weight)]));
-            font.weight = Some(weight);
+            let instance =
+                harfrust::ShaperInstance::from_variations(&reference, variations.iter().copied());
+            font.metrics = metrics;
+            font.instance = Some(instance);
         }
         Ok(font)
     }
 
-    /// The face to read outlines from, at the weight it is drawn at.
+    /// The face to read outlines from, where it is drawn on its axes.
     fn face(&self) -> Result<ttf_parser::Face<'_>, TextError> {
         let mut face =
             ttf_parser::Face::parse(&self.bytes, self.index).map_err(|_| TextError::InvalidFont)?;
-        if let Some(weight) = self.weight {
-            face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), weight);
+        for (tag, value) in &self.variations {
+            face.set_variation(*tag, *value);
         }
         Ok(face)
     }
