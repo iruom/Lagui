@@ -312,11 +312,28 @@ impl Font {
     /// Shape a single directional run, in em units. Break paragraphs and mixed
     /// bidi/script runs in the caller. Cache the returned run instead of shaping per frame.
     pub fn shape(&mut self, text: &str) -> Result<TextRun, TextError> {
+        self.shape_toward(text, None)
+    }
+
+    /// The same, told whether the run is read from the right, as its bidi
+    /// level has it: marks and spaces alone do not tell.
+    pub fn shape_toward(
+        &mut self,
+        text: &str,
+        from_right: Option<bool>,
+    ) -> Result<TextRun, TextError> {
         let reference = harfrust::FontRef::from_index(&self.bytes, self.index)
             .map_err(|_| TextError::InvalidFont)?;
         let mut buffer = harfrust::UnicodeBuffer::new();
         buffer.push_str(text);
+        if let Some(from_right) = from_right {
+            buffer.set_direction(match from_right {
+                true => harfrust::Direction::RightToLeft,
+                false => harfrust::Direction::LeftToRight,
+            });
+        }
         buffer.guess_segment_properties();
+        let from_right = buffer.direction() == harfrust::Direction::RightToLeft;
         let shaped = self
             .shaper
             .shaper(&reference)
@@ -373,7 +390,7 @@ impl Font {
             ink_bounds,
             font_id: self.id,
             glyphs,
-            carets: carets(text, &clusters),
+            carets: carets(text, &clusters, from_right),
             advance: pen,
         })
     }
@@ -476,7 +493,7 @@ fn metrics(face: &ttf_parser::Face<'_>, units: f32) -> FontMetrics {
 /// Caret stops for one shaped directional run. `glyphs` holds each glyph's
 /// cluster byte offset and its horizontal pen span (em) in output order.
 /// Graphemes inside one cluster (a ligature) share its width evenly.
-fn carets(text: &str, glyphs: &[(usize, f32, f32)]) -> Vec<Caret> {
+fn carets(text: &str, glyphs: &[(usize, f32, f32)], rtl: bool) -> Vec<Caret> {
     if text.is_empty() || glyphs.is_empty() {
         return Vec::from([Caret { byte: 0, x: 0. }]);
     }
@@ -492,8 +509,6 @@ fn carets(text: &str, glyphs: &[(usize, f32, f32)]) -> Vec<Caret> {
         }
     }
     clusters.sort_by_key(|cluster| cluster.0);
-    // Shaping output is in visual order; decreasing byte offsets mean RTL.
-    let rtl = glyphs[0].0 > glyphs[glyphs.len() - 1].0;
     let boundaries: Vec<usize> = text
         .grapheme_indices(true)
         .map(|(offset, _)| offset)
